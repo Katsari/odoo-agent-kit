@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import csv
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import sys
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from xml.parsers import expat
 
 from . import __version__
 
@@ -63,6 +65,11 @@ BANNED_FIELDS = {
 }
 
 LEGACY_TUPLE_CODES = {0, 1, 2, 3, 4, 5, 6}
+LIFECYCLE_METHODS = {"create", "write", "unlink", "action_post", "_post", "_auto_init"}
+API_VARARG_DECORATORS = {"depends", "constrains", "onchange"}
+COMPANY_RECORDSET_MODELS = {"account.move", "account.payment", "stock.picking"}
+CR_COMMIT_SKIP_DIRS = {"migrations", "tests", "scripts", "controllers"}
+XML_ID_TAGS = {"record", "template", "menuitem", "report", "act_window"}
 
 
 @dataclass
@@ -72,6 +79,153 @@ class Finding:
     rule: str
     severity: str
     message: str
+
+
+def _str_const(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _str_list_const(node: ast.AST | None) -> list[str]:
+    s = _str_const(node)
+    if s is not None:
+        return [s]
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out: list[str] = []
+        for elt in node.elts:
+            val = _str_const(elt)
+            if val is not None:
+                out.append(val)
+        return out
+    return []
+
+
+def _is_fields_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "fields"
+    )
+
+
+def _is_property_accessor(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in fn.decorator_list:
+        if isinstance(dec, ast.Attribute) and dec.attr in ("setter", "deleter", "getter"):
+            return True
+    return False
+
+
+def _is_overload(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in fn.decorator_list:
+        if isinstance(dec, ast.Name) and dec.id == "overload":
+            return True
+        if isinstance(dec, ast.Attribute) and dec.attr == "overload":
+            return True
+    return False
+
+
+def _is_class_level_api(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in fn.decorator_list:
+        if isinstance(dec, ast.Attribute) and dec.attr in ("model", "model_create_multi"):
+            return True
+        if isinstance(dec, ast.Name) and dec.id in ("staticmethod", "classmethod"):
+            return True
+    return False
+
+
+def _has_super_call(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "super":
+            return True
+    return False
+
+
+def _lint_class_body(cls: ast.ClassDef, path_str: str, findings: list[Finding]) -> None:
+    seen_methods: dict[str, int] = {}
+    seen_fields: dict[str, int] = {}
+    model_name: str | None = None
+    inherits: list[str] = []
+
+    for stmt in cls.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if target.id == "_name":
+                    model_name = _str_const(stmt.value)
+                elif target.id == "_inherit":
+                    inherits.extend(_str_list_const(stmt.value))
+                elif _is_fields_call(stmt.value):
+                    if target.id in seen_fields:
+                        findings.append(
+                            Finding(
+                                path_str,
+                                stmt.lineno,
+                                "O19-DUP-FIELD",
+                                "error",
+                                f"Duplicate field '{target.id}' in class {cls.name} (first defined at line {seen_fields[target.id]}).",
+                            )
+                        )
+                    else:
+                        seen_fields[target.id] = stmt.lineno
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not _is_property_accessor(stmt) and not _is_overload(stmt):
+                if stmt.name in seen_methods:
+                    findings.append(
+                        Finding(
+                            path_str,
+                            stmt.lineno,
+                            "O19-DUP-METHOD",
+                            "error",
+                            f"Duplicate method '{stmt.name}' in class {cls.name} (first defined at line {seen_methods[stmt.name]}); Python silently shadows the first definition.",
+                        )
+                    )
+                else:
+                    seen_methods[stmt.name] = stmt.lineno
+
+    is_odoo_model = model_name is not None or bool(inherits)
+    if not is_odoo_model:
+        return
+
+    model_targets = set(inherits)
+    if model_name:
+        model_targets.add(model_name)
+    check_company_leak = bool(model_targets & COMPANY_RECORDSET_MODELS)
+
+    for stmt in cls.body:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if stmt.name in LIFECYCLE_METHODS and not _has_super_call(stmt):
+            findings.append(
+                Finding(
+                    path_str,
+                    stmt.lineno,
+                    "O19-MISSING-SUPER",
+                    "warning",
+                    f"Lifecycle override '{stmt.name}' in {cls.name} does not call super().",
+                )
+            )
+        if check_company_leak and not _is_class_level_api(stmt) and not stmt.name.startswith("_default_") and stmt.name != "default_get":
+            for sub in ast.walk(stmt):
+                if (
+                    isinstance(sub, ast.Attribute)
+                    and sub.attr == "company"
+                    and isinstance(sub.value, ast.Attribute)
+                    and sub.value.attr == "env"
+                    and isinstance(sub.value.value, ast.Name)
+                    and sub.value.value.id == "self"
+                ):
+                    findings.append(
+                        Finding(
+                            path_str,
+                            sub.lineno,
+                            "O19-ENV-COMPANY-RECORDSET",
+                            "warning",
+                            f"Use record.company_id instead of self.env.company inside {cls.name}.{stmt.name}() to avoid multi-company/branch leaks.",
+                        )
+                    )
 
 
 def lint_python_file(path: Path, strict_x2many: bool = False) -> list[Finding]:
@@ -87,9 +241,13 @@ def lint_python_file(path: Path, strict_x2many: bool = False) -> list[Finding]:
     mentions_account = "account.account" in source
     mentions_groups = "res.groups" in source
     mentions_users = "res.users" in source
+    check_cr_commit = not any(part in CR_COMMIT_SKIP_DIRS for part in path.parts)
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if isinstance(node, ast.ClassDef):
+            _lint_class_body(node, str(path), findings)
+
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             val = node.value.strip()
             if val in BANNED_MODELS:
                 rule, sev, msg = BANNED_MODELS[val]
@@ -184,6 +342,17 @@ def lint_python_file(path: Path, strict_x2many: bool = False) -> list[Finding]:
                                 "@api.returns was removed in Odoo 19.",
                             )
                         )
+                    elif dec.func.attr in API_VARARG_DECORATORS:
+                        if any(isinstance(arg, (ast.List, ast.Tuple)) for arg in dec.args):
+                            findings.append(
+                                Finding(
+                                    str(path),
+                                    dec.lineno,
+                                    "O19-API-LIST-ARG",
+                                    "error",
+                                    f"@api.{dec.func.attr}() expects *args strings, not a list or tuple.",
+                                )
+                            )
                     elif dec.func.attr == "route":
                         for kw in dec.keywords:
                             if (
@@ -255,6 +424,69 @@ def lint_python_file(path: Path, strict_x2many: bool = False) -> list[Finding]:
                                 "Do not pass an f-string to cr.execute(); use %s query parameters or psycopg2.sql.",
                             )
                         )
+                elif node.func.attr == "commit" and check_cr_commit:
+                    recv = node.func.value
+                    is_cr = (isinstance(recv, ast.Attribute) and recv.attr == "cr") or (
+                        isinstance(recv, ast.Name) and recv.id == "cr"
+                    )
+                    if is_cr:
+                        findings.append(
+                            Finding(
+                                str(path),
+                                node.lineno,
+                                "O19-CR-COMMIT",
+                                "warning",
+                                "Avoid cr.commit() inside models/wizards; it breaks Odoo transactions and savepoint tests.",
+                            )
+                        )
+                elif node.func.attr == "Constraint":
+                    def_arg = node.args[0] if node.args else None
+                    if def_arg is None:
+                        for kw in node.keywords:
+                            if kw.arg == "definition":
+                                def_arg = kw.value
+                                break
+                    def_val = _str_const(def_arg)
+                    if def_val is not None and not def_val.strip():
+                        findings.append(
+                            Finding(
+                                str(path),
+                                node.lineno,
+                                "O19-EMPTY-CONSTRAINT",
+                                "error",
+                                "models.Constraint() has an empty SQL definition (crashes Odoo 19 upgrade).",
+                            )
+                        )
+            elif isinstance(node.func, ast.Name) and node.func.id == "Constraint":
+                def_arg = node.args[0] if node.args else None
+                if def_arg is None:
+                    for kw in node.keywords:
+                        if kw.arg == "definition":
+                            def_arg = kw.value
+                            break
+                def_val = _str_const(def_arg)
+                if def_val is not None and not def_val.strip():
+                    findings.append(
+                        Finding(
+                            str(path),
+                            node.lineno,
+                            "O19-EMPTY-CONSTRAINT",
+                            "error",
+                            "Constraint() has an empty SQL definition (crashes Odoo 19 upgrade).",
+                        )
+                    )
+
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            if isinstance(node.operand, ast.Attribute) and node.operand.attr == "display_type":
+                findings.append(
+                    Finding(
+                        str(path),
+                        node.lineno,
+                        "O19-DISPLAY-TYPE-TRUTHY",
+                        "warning",
+                        "Do not check 'not line.display_type' (Odoo 19 product lines use display_type == 'product', not False).",
+                    )
+                )
 
         elif isinstance(node, ast.Compare) and mentions_payment:
             left = node.left
@@ -360,6 +592,25 @@ def lint_xml_file(path: Path) -> list[Finding]:
         for ln in _find_xml_lines(clean, re.compile(r'name\s*=\s*["\']groups_id["\']')):
             findings.append(Finding(str(path), ln, "O19-XML-GROUPS-ID", "warning", "res.users.groups_id was renamed to group_ids in Odoo 19."))
 
+    has_user_company_rule = False
+    for el in root.iter("record"):
+        if el.attrib.get("model") == "ir.rule":
+            for fld in el.findall("field"):
+                if fld.attrib.get("name") == "domain_force" and fld.text and "user.company_id" in fld.text:
+                    has_user_company_rule = True
+                    break
+    if has_user_company_rule:
+        for ln in _find_xml_lines(clean, re.compile(r"\buser\.company_id\b")):
+            findings.append(
+                Finding(
+                    str(path),
+                    ln,
+                    "O19-RULE-USER-COMPANY",
+                    "warning",
+                    "ir.rule domain uses user.company_id; use company_ids for multi-company/branch support.",
+                )
+            )
+
     for model_name, (rule, sev, msg) in BANNED_MODELS.items():
         if model_name in clean:
             for ln in _find_xml_lines(clean, re.compile(re.escape(model_name))):
@@ -369,6 +620,267 @@ def lint_xml_file(path: Path) -> list[Finding]:
         if field_name in clean:
             for ln in _find_xml_lines(clean, re.compile(rf"\b{re.escape(field_name)}\b")):
                 findings.append(Finding(str(path), ln, rule, sev, msg))
+
+    return findings
+
+
+def _display_path(path: Path) -> str:
+    cwd = Path.cwd().resolve()
+    resolved = path.resolve()
+    if resolved.is_relative_to(cwd):
+        return str(resolved.relative_to(cwd))
+    return str(path)
+
+
+def _find_enclosing_module(path: Path) -> Path | None:
+    cur = path.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    while True:
+        if (cur / "__manifest__.py").is_file():
+            return cur
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def _extract_new_models(py_file: Path) -> list[tuple[str, int, bool]]:
+    """Return (model_name, lineno, has_company_id) for brand-new models.Model classes."""
+    try:
+        tree = ast.parse(py_file.read_text(encoding="utf-8", errors="replace"), filename=str(py_file))
+    except SyntaxError:
+        return []
+
+    found: list[tuple[str, int, bool]] = []
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        base_names: set[str] = set()
+        for base in node.bases:
+            if isinstance(base, ast.Attribute):
+                base_names.add(base.attr)
+            elif isinstance(base, ast.Name):
+                base_names.add(base.id)
+        if base_names & {"TransientModel", "AbstractModel", "TransactionCase", "HttpCase", "SavepointCase", "TestCase"}:
+            continue
+        if "Model" not in base_names:
+            continue
+
+        model_name: str | None = None
+        inherits: list[str] = []
+        is_abstract = False
+        is_registered = True
+        has_company_id = False
+
+        for stmt in node.body:
+            if not isinstance(stmt, ast.Assign):
+                continue
+            for target in stmt.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if target.id == "_name":
+                    model_name = _str_const(stmt.value)
+                elif target.id == "_inherit":
+                    inherits.extend(_str_list_const(stmt.value))
+                elif target.id == "_abstract" and isinstance(stmt.value, ast.Constant) and stmt.value.value is True:
+                    is_abstract = True
+                elif target.id == "_register" and isinstance(stmt.value, ast.Constant) and stmt.value.value is False:
+                    is_registered = False
+                elif target.id == "company_id" and _is_fields_call(stmt.value):
+                    if isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr == "Many2one":
+                        has_company_id = True
+
+        if not model_name or is_abstract or not is_registered:
+            continue
+        # Extending an existing model while repeating _name is not a new model.
+        if model_name in inherits:
+            continue
+        found.append((model_name, node.lineno, has_company_id))
+    return found
+
+
+def _collect_xml_ids(xml_file: Path) -> list[tuple[str, int]]:
+    """Return (raw_id, lineno) for Odoo XML ID elements in a data XML file."""
+    ids: list[tuple[str, int]] = []
+    parser = expat.ParserCreate()
+
+    def start_element(name: str, attrs: dict[str, str]) -> None:
+        if name in XML_ID_TAGS:
+            xml_id = (attrs.get("id") or "").strip()
+            if xml_id:
+                ids.append((xml_id, parser.CurrentLineNumber))
+
+    parser.StartElementHandler = start_element
+    try:
+        parser.Parse(xml_file.read_text(encoding="utf-8", errors="replace"), True)
+    except expat.ExpatError:
+        return []
+    return ids
+
+
+def lint_module(mod_dir: Path, changed_set: set[Path] | None = None) -> list[Finding]:
+    """Run module-level manifest, ACL, multi-company rule, and duplicate XML ID checks."""
+    findings: list[Finding] = []
+    manifest_path = mod_dir / "__manifest__.py"
+    if not manifest_path.is_file():
+        return findings
+
+    manifest_text = manifest_path.read_text(encoding="utf-8", errors="replace")
+    try:
+        manifest = ast.literal_eval(manifest_text)
+    except Exception:
+        return findings
+    if not isinstance(manifest, dict):
+        return findings
+
+    manifest_lines = manifest_text.splitlines()
+
+    def manifest_line_for(needle: str) -> int:
+        for idx, line in enumerate(manifest_lines, start=1):
+            if needle in line:
+                return idx
+        return 1
+
+    def is_touched(*paths: Path) -> bool:
+        if changed_set is None:
+            return True
+        return any(p.resolve() in changed_set for p in paths)
+
+    # 1. Manifest data/demo files must exist on disk (never check assets).
+    data_entries: list[str] = []
+    for section in ("data", "demo"):
+        raw_list = manifest.get(section)
+        if not isinstance(raw_list, (list, tuple)):
+            continue
+        for item in raw_list:
+            if not isinstance(item, str):
+                continue
+            rel = item.strip().lstrip("/")
+            if section == "data":
+                data_entries.append(Path(rel).as_posix().lstrip("./"))
+            if not (mod_dir / rel).is_file() and is_touched(manifest_path):
+                findings.append(
+                    Finding(
+                        _display_path(manifest_path),
+                        manifest_line_for(item.strip()),
+                        "O19-MANIFEST-MISSING-FILE",
+                        "error",
+                        f"Manifest '{section}' entry does not exist on disk: {rel}",
+                    )
+                )
+
+    # 2. security/ir.model.access.csv on disk must be listed in manifest data.
+    acl_path = mod_dir / "security" / "ir.model.access.csv"
+    if acl_path.is_file() and "security/ir.model.access.csv" not in data_entries:
+        if is_touched(manifest_path, acl_path):
+            findings.append(
+                Finding(
+                    _display_path(manifest_path),
+                    1,
+                    "O19-ACL-NOT-IN-MANIFEST",
+                    "error",
+                    "security/ir.model.access.csv exists on disk but is not listed in __manifest__.py 'data'.",
+                )
+            )
+
+    # 3. Collect ACL model XML IDs from CSV files listed in manifest data.
+    acl_models: set[str] = set()
+    for rel in data_entries:
+        if not rel.endswith(".csv"):
+            continue
+        csv_path = mod_dir / rel
+        if not csv_path.is_file():
+            continue
+        try:
+            with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                reader = csv.DictReader(fh)
+                for row in reader:
+                    raw_ref = (row.get("model_id:id") or row.get("model_id/id") or "").strip()
+                    if raw_ref:
+                        acl_models.add(raw_ref.split(".")[-1])
+        except OSError:
+            continue
+
+    # 4. Collect ir.rule model XML IDs and check duplicate XML IDs across data (and separately demo).
+    rule_models: set[str] = set()
+    mod_name = mod_dir.name
+    for section in ("data", "demo"):
+        raw_list = manifest.get(section)
+        if not isinstance(raw_list, (list, tuple)):
+            continue
+        seen_ids: dict[str, tuple[Path, int]] = {}
+        for item in raw_list:
+            if not isinstance(item, str) or not item.strip().endswith(".xml"):
+                continue
+            xml_file = mod_dir / item.strip().lstrip("/")
+            if not xml_file.is_file():
+                continue
+            for raw_id, ln in _collect_xml_ids(xml_file):
+                if "." in raw_id:
+                    prefix, local_id = raw_id.split(".", 1)
+                    if prefix != mod_name:
+                        continue
+                    norm_id = local_id
+                else:
+                    norm_id = raw_id
+                if norm_id in seen_ids:
+                    first_file, first_line = seen_ids[norm_id]
+                    if is_touched(xml_file, first_file):
+                        findings.append(
+                            Finding(
+                                _display_path(xml_file),
+                                ln,
+                                "O19-DUP-XML-ID",
+                                "error",
+                                f"Duplicate XML ID '{norm_id}' in module '{mod_name}' (first defined at {_display_path(first_file)}:{first_line}).",
+                            )
+                        )
+                else:
+                    seen_ids[norm_id] = (xml_file, ln)
+
+            if section == "data":
+                try:
+                    root = ET.fromstring(xml_file.read_text(encoding="utf-8", errors="replace"))
+                except ET.ParseError:
+                    continue
+                for el in root.iter("record"):
+                    if el.attrib.get("model") == "ir.rule":
+                        for fld in el.findall("field"):
+                            if fld.attrib.get("name") == "model_id":
+                                ref = (fld.attrib.get("ref") or "").strip()
+                                if ref:
+                                    rule_models.add(ref.split(".")[-1])
+
+    # 5. Check new models.Model classes for ACLs and multi-company ir.rules.
+    skip_mod_dirs = SKIP_DIRS | {"tests", "migrations", "static"}
+    for dirpath, dirnames, filenames in os.walk(mod_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_mod_dirs)
+        for fname in sorted(filenames):
+            if not fname.endswith(".py") or fname in ("__manifest__.py", "__init__.py"):
+                continue
+            py_file = Path(dirpath) / fname
+            for model_name, lineno, has_company_id in _extract_new_models(py_file):
+                expected_ref = "model_" + model_name.replace(".", "_")
+                if expected_ref not in acl_models and is_touched(py_file, manifest_path, acl_path):
+                    findings.append(
+                        Finding(
+                            _display_path(py_file),
+                            lineno,
+                            "O19-MISSING-ACL",
+                            "error",
+                            f"New model '{model_name}' has no '{expected_ref}' entry in module ir.model.access.csv.",
+                        )
+                    )
+                if has_company_id and expected_ref not in rule_models and is_touched(py_file, manifest_path):
+                    findings.append(
+                        Finding(
+                            _display_path(py_file),
+                            lineno,
+                            "O19-MISSING-COMPANY-RULE",
+                            "warning",
+                            f"New model '{model_name}' defines company_id but has no multi-company ir.rule in module data XML.",
+                        )
+                    )
 
     return findings
 
@@ -389,7 +901,12 @@ def iter_target_files(targets: list[Path], exclude: set[str] | None = None) -> l
     return files
 
 
-def _git_changed_files(targets: list[Path], base: str, exclude: set[str] | None = None) -> list[Path]:
+def _git_changed_files(
+    targets: list[Path],
+    base: str,
+    exclude: set[str] | None = None,
+    suffixes: tuple[str, ...] = (".py", ".xml"),
+) -> list[Path]:
     skip = SKIP_DIRS | (exclude or set())
     probe_dir = targets[0] if targets[0].is_dir() else targets[0].parent
     top = subprocess.run(
@@ -434,7 +951,7 @@ def _git_changed_files(targets: list[Path], base: str, exclude: set[str] | None 
     matched: list[Path] = []
     for rel in sorted(rel_paths):
         cand = (repo_root / rel).resolve()
-        if not cand.is_file() or cand.suffix not in (".py", ".xml"):
+        if not cand.is_file() or cand.suffix not in suffixes:
             continue
         for t in resolved_targets:
             if cand == t:
@@ -477,15 +994,25 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     exclude_set = {item.strip() for item in args.exclude.split(",") if item.strip()}
+    module_changed_set: set[Path] | None = None
+    module_probe_paths: list[Path]
     if args.changed or args.base is not None:
         base_ref = args.base or "HEAD"
         try:
-            files = _git_changed_files(targets, base_ref, exclude=exclude_set)
+            changed_all = _git_changed_files(targets, base_ref, exclude=exclude_set, suffixes=(".py", ".xml", ".csv"))
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 2
+        files = [p for p in changed_all if p.suffix in (".py", ".xml")]
+        module_changed_set = {p.resolve() for p in changed_all}
+        module_probe_paths = changed_all
     else:
         files = iter_target_files(targets, exclude=exclude_set)
+        if all(t.is_file() for t in targets):
+            module_changed_set = {t.resolve() for t in targets}
+            module_probe_paths = list(targets)
+        else:
+            module_probe_paths = files
 
     findings: list[Finding] = []
     for path in files:
@@ -493,6 +1020,13 @@ def main(argv: list[str] | None = None) -> int:
             findings.extend(lint_python_file(path, strict_x2many=args.strict_x2many))
         elif path.suffix == ".xml":
             findings.extend(lint_xml_file(path))
+
+    seen_modules: set[Path] = set()
+    for p in module_probe_paths:
+        mod_dir = _find_enclosing_module(p)
+        if mod_dir is not None and mod_dir not in seen_modules:
+            seen_modules.add(mod_dir)
+            findings.extend(lint_module(mod_dir, changed_set=module_changed_set))
 
     unique: list[Finding] = []
     seen: set[tuple[str, int, str]] = set()

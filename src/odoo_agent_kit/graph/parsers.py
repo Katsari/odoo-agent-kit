@@ -114,7 +114,7 @@ def _str_dict(node: ast.AST | None) -> dict[str, str]:
     if not isinstance(node, ast.Dict):
         return {}
     out: dict[str, str] = {}
-    for k, v in zip(node.keys, node.values):
+    for k, v in zip(node.keys, node.values, strict=True):
         ks = _str_or_none(k)
         vs = _str_or_none(v)
         if ks and vs:

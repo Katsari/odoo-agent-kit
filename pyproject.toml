@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "odoo-agent-kit"
-version = "0.1.1"
+version = "0.2.0"
 description = "Offline AST/XML code graph, Odoo 19 static linter, GitHub Action, and agent skill for AI coding agents."
 readme = "README.md"
 license = "MIT"
@@ -36,3 +36,9 @@ odoo-lint = "odoo_agent_kit.lint:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E9", "F", "B"]
