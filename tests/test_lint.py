@@ -307,6 +307,217 @@ class TestOdooLint(unittest.TestCase):
         self.assertNotIn("main_only.py", out)
         self.assertIn("Scanned 1 files: 1 errors, 0 warnings.", out)
 
+    def test_v02_python_rules_and_false_positive_guards(self) -> None:
+        py = _write(
+            self.tmp / "my_mod" / "models" / "account_move.py",
+            """
+            from typing import overload
+            from odoo import api, fields, models
+
+            class AccountMove(models.Model):
+                _inherit = 'account.move'
+
+                _empty_c = models.Constraint("")
+                _valid_c = models.Constraint("UNIQUE(name)", "unique")
+
+                foo = fields.Char()
+                foo = fields.Char()
+
+                plain_attr = 1
+                plain_attr = 2
+
+                @property
+                def val(self):
+                    return 1
+
+                @val.setter
+                def val(self, v):
+                    pass
+
+                @overload
+                def overloaded(self, x: int) -> int: ...
+                def overloaded(self, x):
+                    return x
+
+                if True:
+                    def cond_method(self):
+                        return 1
+                else:
+                    def cond_method(self):
+                        return 2
+
+                @api.depends(['foo'])
+                def _compute_x(self):
+                    return self.line_ids.filtered(lambda l: not l.display_type)
+
+                def action_post(self):
+                    return self.env.company
+
+                def action_post(self):
+                    self.env.cr.commit()
+                    return super().action_post()
+
+                @api.model
+                def _default_company(self):
+                    return self.env.company
+
+                def default_get(self, fields_list):
+                    _ = self.env.company
+                    return super().default_get(fields_list)
+
+            class PlainHelper:
+                def write(self):
+                    return True
+            """,
+        )
+        findings = lint.lint_python_file(py)
+        by_rule: dict[str, list[lint.Finding]] = {}
+        for f in findings:
+            by_rule.setdefault(f.rule, []).append(f)
+
+        self.assertEqual(len(by_rule.get("O19-DUP-METHOD", [])), 1)
+        self.assertIn("action_post", by_rule["O19-DUP-METHOD"][0].message)
+        self.assertEqual(len(by_rule.get("O19-DUP-FIELD", [])), 1)
+        self.assertIn("foo", by_rule["O19-DUP-FIELD"][0].message)
+        self.assertEqual(len(by_rule.get("O19-EMPTY-CONSTRAINT", [])), 1)
+        self.assertEqual(len(by_rule.get("O19-API-LIST-ARG", [])), 1)
+        self.assertEqual(len(by_rule.get("O19-DISPLAY-TYPE-TRUTHY", [])), 1)
+        self.assertEqual(len(by_rule.get("O19-MISSING-SUPER", [])), 1)
+        self.assertIn("action_post", by_rule["O19-MISSING-SUPER"][0].message)
+        self.assertEqual(len(by_rule.get("O19-CR-COMMIT", [])), 1)
+        # Only action_post should trigger O19-ENV-COMPANY-RECORDSET, not @api.model or default_get.
+        self.assertEqual(len(by_rule.get("O19-ENV-COMPANY-RECORDSET", [])), 1)
+
+        # cr.commit() in migrations/ and tests/ must be skipped.
+        mig = _write(self.tmp / "my_mod" / "migrations" / "19.0.1.0" / "post.py", "def migrate(cr, v):\n    cr.commit()\n")
+        self.assertEqual([f.rule for f in lint.lint_python_file(mig)], [])
+        tst = _write(self.tmp / "my_mod" / "tests" / "test_x.py", "def t(self):\n    self.env.cr.commit()\n")
+        self.assertEqual([f.rule for f in lint.lint_python_file(tst)], [])
+
+    def test_v02_xml_rule_user_company(self) -> None:
+        bad_rule = _write(
+            self.tmp / "sec.xml",
+            """
+            <odoo>
+              <record id="rule_bad" model="ir.rule">
+                <field name="model_id" ref="model_x_thing"/>
+                <field name="domain_force">[('company_id', '=', user.company_id.id)]</field>
+              </record>
+            </odoo>
+            """,
+        )
+        self.assertEqual([f.rule for f in lint.lint_xml_file(bad_rule)], ["O19-RULE-USER-COMPANY"])
+
+        ok_rule = _write(
+            self.tmp / "sec_ok.xml",
+            """
+            <odoo>
+              <record id="rule_ok" model="ir.rule">
+                <field name="model_id" ref="model_x_thing"/>
+                <field name="domain_force">[('company_id', 'in', company_ids)]</field>
+              </record>
+            </odoo>
+            """,
+        )
+        self.assertEqual([f.rule for f in lint.lint_xml_file(ok_rule)], [])
+
+    def test_v02_module_sanity_checks_and_changed_scoping(self) -> None:
+        mod = self.tmp / "repo" / "demo_mod"
+        _write(
+            mod / "__manifest__.py",
+            """
+            {
+                'name': 'Demo',
+                'data': [
+                    'views/a.xml',
+                    'views/b.xml',
+                    'views/missing.xml',
+                ],
+                'demo': [
+                    'demo/missing_demo.xml',
+                ],
+                'assets': {
+                    'web.assets_backend': [
+                        ('remove', 'demo_mod/static/src/old.js'),
+                        'demo_mod/static/src/xml/**/*.xml',
+                    ],
+                },
+            }
+            """,
+        )
+        # Exists on disk but omitted from manifest data.
+        _write(
+            mod / "security" / "ir.model.access.csv",
+            "id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink\n",
+        )
+        _write(
+            mod / "views" / "a.xml",
+            """
+            <odoo>
+              <record id="dup_view" model="ir.ui.view"><field name="name">A</field></record>
+            </odoo>
+            """,
+        )
+        _write(
+            mod / "views" / "b.xml",
+            """
+            <odoo>
+              <menuitem id="demo_mod.dup_view" name="Collision"/>
+            </odoo>
+            """,
+        )
+        # OWL template in static/src/xml/ must NOT trigger O19-DUP-XML-ID.
+        _write(mod / "static" / "src" / "xml" / "owl.xml", "<templates><t t-name='x'/></templates>\n")
+        _write(
+            mod / "models" / "models.py",
+            """
+            from odoo import fields, models
+
+            class BrandNew(models.Model):
+                _name = 'demo.brand.new'
+                company_id = fields.Many2one('res.company')
+
+            class SqlView(models.Model):
+                _name = 'demo.sql.view'
+                _auto = False
+
+            class ExtendedWithName(models.Model):
+                _name = 'account.move'
+                _inherit = ['account.move', 'mail.thread']
+
+            class MyWiz(models.TransientModel):
+                _name = 'demo.wiz'
+
+            class MyMixin(models.AbstractModel):
+                _name = 'demo.mixin'
+
+            class Unregistered(models.Model):
+                _name = 'demo.unreg'
+                _register = False
+            """,
+        )
+
+        findings = lint.lint_module(mod)
+        by_rule: dict[str, list[lint.Finding]] = {}
+        for f in findings:
+            by_rule.setdefault(f.rule, []).append(f)
+
+        self.assertEqual(len(by_rule.get("O19-MANIFEST-MISSING-FILE", [])), 2)
+        self.assertEqual(len(by_rule.get("O19-ACL-NOT-IN-MANIFEST", [])), 1)
+        self.assertEqual(len(by_rule.get("O19-DUP-XML-ID", [])), 1)
+        # Only BrandNew and SqlView should trigger O19-MISSING-ACL (not ExtendedWithName/MyWiz/MyMixin/Unregistered).
+        acl_msgs = sorted(f.message for f in by_rule.get("O19-MISSING-ACL", []))
+        self.assertEqual(len(acl_msgs), 2)
+        self.assertIn("demo.brand.new", acl_msgs[0])
+        self.assertIn("demo.sql.view", acl_msgs[1])
+        # Only BrandNew has company_id without an ir.rule.
+        self.assertEqual(len(by_rule.get("O19-MISSING-COMPANY-RULE", [])), 1)
+
+        # Changed-only scoping: editing an unrelated clean file must not blame untouched module issues.
+        clean_py = _write(mod / "models" / "clean.py", "x = 1\n")
+        scoped = lint.lint_module(mod, changed_set={clean_py.resolve()})
+        self.assertEqual(scoped, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

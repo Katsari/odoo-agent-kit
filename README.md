@@ -6,18 +6,18 @@ Offline AST/XML code graph, Odoo 19 static linter, GitHub Action, and agent skil
 
 Odoo codebases are hard for AI coding agents to navigate with `grep` or `rg`. A single model (`account.move`) or form view (`account.view_move_form`) is spread across dozens of inherited modules whose real execution order depends on `__manifest__.py` dependencies, `data` load order, and view `priority`. Text search cannot see that order, cannot tell whether an override calls `super()`, and misses `@api.depends`, `related=` fields, and XML `xpath` chains.
 
-Without a code graph, an agent spends 10-20 tool calls and thousands of context tokens reading whole files to orient itself, and still risks missing a downstream override or writing removed Odoo 17/18 patterns (`stock.valuation.layer`, `_sql_constraints`, `<tree>`, `attrs=`).
+Without a code graph, an agent spends 10-20 tool calls and thousands of context tokens running extra searches across modules to orient itself, and still risks missing a downstream override or writing removed Odoo 17/18 patterns (`stock.valuation.layer`, `_sql_constraints`, `<tree>`, `attrs=`).
 
 `odoo-agent-kit` replaces that loop with fast, capped CLI queries:
 
 - **One command instead of a grep loop:** get the exact `file:line` locations of every override, dependency, or `xpath` in `__manifest__.py` load order (~0.2s), so the agent reads only the lines that matter and keeps context small.
 - **No server, no MCP overhead:** pure Python 3.10+ standard library, zero dependencies, local SQLite index that auto-refreshes changed files.
-- **Catch Odoo 19 breaks before running Odoo:** `odoo-lint --changed` checks only the files you touched against 25+ Odoo 19 AST and XML rules in under a second.
+- **Catch Odoo 19 breaks before running Odoo:** `odoo-lint --changed` checks only the files you touched against 35+ Odoo 19 AST, XML, and module-level rules in under a second.
 
 ## What you get
 
 - **`odoo-graph`**: Auto-refreshing SQLite index of Odoo models, method overrides (in `__manifest__.py` load order), fields, `@api.depends` reactions, XML view inheritance trees, XML ID references, `ir.rule` record rules, ACLs, constraints, and `git diff` blast radius. Compact capped output by default to keep agent context small.
-- **`odoo-lint`**: Static AST + XML linter that catches Odoo 19 breaking changes (`stock.valuation.layer`, `_sql_constraints`, `<tree>`, `attrs=`, `res.groups.category_id`, `account.payment` `posted` state, and more), with `--changed` / `--base` git-diff filtering.
+- **`odoo-lint`**: Static AST, XML, and module-level linter that catches Odoo 19 breaking changes (`stock.valuation.layer`, `_sql_constraints`, `<tree>`, `attrs=`, `res.groups.category_id`, `account.payment` `posted` state), duplicate methods/fields/XML IDs, missing ACLs or manifest files, and multi-company traps, with `--changed` / `--base` git-diff filtering.
 - **GitHub Action**: Drop-in PR check with inline `::error` and `::warning` annotations (~1s, no install step).
 - **Agent skill**: Concise, context-conscious workflow (`skills/odoo-agent-kit/SKILL.md`) teaching coding agents which `odoo-graph` query to run before editing and how to verify with `odoo-graph diff` and `odoo-lint --changed`.
 
@@ -112,7 +112,7 @@ odoo-lint ./my_addons --exclude legacy_module --strict-x2many --limit 20 --json
 ```
 
 <details>
-<summary>Odoo 19 rules checked (25+ AST &amp; XML checks)</summary>
+<summary>Odoo 19 rules checked (35+ AST, XML &amp; module checks)</summary>
 
 | Rule | Severity | Catches |
 | --- | --- | --- |
@@ -121,6 +121,9 @@ odoo-lint ./my_addons --exclude legacy_module --strict-x2many --limit 20 --json
 | `O19-UOM-CAT` / `O19-UOM-PO` | error | Removed `uom.category` and `product.template.uom_po_id`. |
 | `O19-FP-TAX-MODEL` | error | Removed `account.fiscal.position.tax`. |
 | `O19-SQL-CONSTRAINTS` | error | Removed `_sql_constraints` (use `models.Constraint`). |
+| `O19-EMPTY-CONSTRAINT` | error | `models.Constraint("")` with an empty SQL definition. |
+| `O19-API-LIST-ARG` | error | `@api.depends(["a"])` / `@api.constrains(["a"])` / `@api.onchange(["a"])` passed a list instead of string args. |
+| `O19-DUP-METHOD` / `O19-DUP-FIELD` | error | Duplicate method or field definitions in the same model class (silent Python overwrite). |
 | `O19-ENV-SHORTCUT` | error | Removed `self._cr`, `self._context`, `self._uid` (use `self.env.*`). |
 | `O19-CHECK-ACCESS` | error | Removed `check_access_rights()` / `check_access_rule()` (use `check_access()`). |
 | `O19-NAME-GET` | error | Removed `name_get()` (override `_compute_display_name`). |
@@ -131,6 +134,16 @@ odoo-lint ./my_addons --exclude legacy_module --strict-x2many --limit 20 --json
 | `O19-SQL-FSTRING` | error | `cr.execute(f"...")` SQL injection risk. |
 | `O19-XML-TREE` / `O19-XML-ATTRS` / `O19-XML-STATES` | error | Removed `<tree>`, `attrs=`, and `states=` in XML views. |
 | `O19-XML-TESC` / `O19-XML-TRAW` | error | Removed QWeb `t-esc` and `t-raw` (use `t-out`). |
+| `O19-MANIFEST-MISSING-FILE` | error | File listed in `__manifest__.py` `data`/`demo` does not exist on disk. |
+| `O19-ACL-NOT-IN-MANIFEST` | error | `security/ir.model.access.csv` exists on disk but is not listed in `__manifest__.py` `data`. |
+| `O19-MISSING-ACL` | error | New `models.Model` defined in a module with no `ir.model.access.csv` entry. |
+| `O19-DUP-XML-ID` | error | Duplicate XML ID across `data` (or `demo`) files in the same module. |
+| `O19-DISPLAY-TYPE-TRUTHY` | warning | `not line.display_type` check (in Odoo 19 normal lines have `display_type == 'product'`). |
+| `O19-MISSING-SUPER` | warning | Lifecycle override (`create`, `write`, `unlink`, `action_post`, `action_confirm`, `action_cancel`, `button_validate`, `_compute_display_name`) missing `super()`. |
+| `O19-CR-COMMIT` | warning | `cr.commit()` inside model/wizard code (breaks transactions and test rollbacks). |
+| `O19-ENV-COMPANY-RECORDSET` | warning | `self.env.company` inside `account.move` / `account.payment` / `stock.picking` record methods instead of `record.company_id`. |
+| `O19-RULE-USER-COMPANY` | warning | `user.company_id` in `ir.rule` `domain_force` instead of `company_ids`. |
+| `O19-MISSING-COMPANY-RULE` | warning | New `models.Model` with `company_id` field and no `ir.rule` in module `data`. |
 | `O19-PAY-POSTED` | warning | Comparing `account.payment` `state` to `'posted'` (Odoo 19 uses `'in_process'`/`'paid'`). |
 | `O19-ACC-DEPRECATED` | warning | `account.account.deprecated` replaced by `active`. |
 | `O19-GRP-CAT` | warning | `res.groups.category_id` replaced by `privilege_id`. |
@@ -168,14 +181,14 @@ jobs:
 
       - name: Lint PR changes
         if: github.event_name == 'pull_request'
-        uses: Katsari/odoo-agent-kit@v0.1.1
+        uses: Katsari/odoo-agent-kit@v0.2.0
         with:
           base: ${{ github.event.pull_request.base.sha }}
           strict-x2many: "true"
 
       - name: Lint full repository
         if: github.event_name == 'workflow_dispatch'
-        uses: Katsari/odoo-agent-kit@v0.1.1
+        uses: Katsari/odoo-agent-kit@v0.2.0
         with:
           exclude: "third_party"
 ```
@@ -190,6 +203,8 @@ All inputs are optional (`.git`, `.github`, `__pycache__`, and `.venv` are alrea
 | `changed-only` | `"false"` | Only lint git-changed and untracked files against `HEAD`. |
 | `strict-x2many` | `"false"` | Warn on legacy `(0, 0, ...)` x2many tuple commands. |
 | `fail-on-warn` | `"false"` | Fail the workflow on warnings as well as errors. |
+
+Pair it with a lightweight `ruff` step (`--select E9,F63,F7,F82,F811` on changed `.py` files, ignoring `F401` in `__init__.py`) to also catch Python syntax errors, undefined names, and redefined symbols without style churn.
 
 ## Tests
 
