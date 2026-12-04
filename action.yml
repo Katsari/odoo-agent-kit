@@ -21,6 +21,14 @@ inputs:
     description: Fail the step on warnings as well as errors.
     required: false
     default: "false"
+  changed-only:
+    description: Only lint git-changed and untracked files (checkout with fetch-depth 0 or 2 so base is available).
+    required: false
+    default: "false"
+  base:
+    description: Git ref to diff against (implies changed-only; e.g. github.event.pull_request.base.sha).
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -32,6 +40,8 @@ runs:
         LINT_EXCLUDE: ${{ inputs.exclude }}
         LINT_STRICT_X2MANY: ${{ inputs.strict-x2many }}
         LINT_FAIL_ON_WARN: ${{ inputs.fail-on-warn }}
+        LINT_CHANGED_ONLY: ${{ inputs.changed-only }}
+        LINT_BASE: ${{ inputs.base }}
       run: |
         ARGS=(--github-annotations)
         if [ -n "$LINT_EXCLUDE" ]; then
@@ -42,6 +52,11 @@ runs:
         fi
         if [ "$LINT_FAIL_ON_WARN" = "true" ]; then
           ARGS+=(--fail-on-warn)
+        fi
+        if [ -n "$LINT_BASE" ]; then
+          ARGS+=(--base "$LINT_BASE")
+        elif [ "$LINT_CHANGED_ONLY" = "true" ]; then
+          ARGS+=(--changed)
         fi
         # shellcheck disable=SC2086
         PYTHONPATH="${{ github.action_path }}/src" python3 -m odoo_agent_kit.lint "${ARGS[@]}" -- $LINT_PATH

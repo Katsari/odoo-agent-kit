@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import tempfile
 import textwrap
@@ -253,6 +254,58 @@ class TestOdooLint(unittest.TestCase):
             rc2 = lint.main(["--changed", str(repo)])
         self.assertEqual(rc2, 1)
         self.assertIn("O19-UOM-CAT", buf2.getvalue())
+
+    def test_base_ref_merge_base_exclude_and_relative_annotations(self) -> None:
+        repo = self.tmp / "pr_repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+
+        _write(repo / "mod_a" / "ok.py", "x = 1\n")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        # Feature branch adds a bad file, an excluded file, and a .github script.
+        subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "feat"], check=True)
+        _write(repo / "mod_a" / "pr_bad.py", "y = 'uom.category'\n")
+        _write(repo / "third_party" / "ignored.py", "y = 'stock.valuation.layer'\n")
+        _write(repo / ".github" / "scripts" / "tool.py", "y = 'stock.valuation.layer'\n")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "feat"], check=True)
+
+        # Advance main independently with an unrelated bad file (must not be blamed on feat).
+        subprocess.run(["git", "-C", str(repo), "checkout", "-q", "main"], check=True)
+        _write(repo / "mod_b" / "main_only.py", "z = 'procurement.group'\n")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "main-only"], check=True)
+        base_sha = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        subprocess.run(["git", "-C", str(repo), "checkout", "-q", "feat"], check=True)
+
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(repo)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = lint.main(
+                    ["--github-annotations", "--exclude", "third_party", "--base", base_sha, "--", "."]
+                )
+        finally:
+            os.chdir(old_cwd)
+
+        self.assertEqual(rc, 1)
+        out = buf.getvalue()
+        self.assertIn("::error file=mod_a/pr_bad.py,line=1,title=O19-UOM-CAT::", out)
+        self.assertNotIn("third_party", out)
+        self.assertNotIn(".github", out)
+        self.assertNotIn("main_only.py", out)
+        self.assertIn("Scanned 1 files: 1 errors, 0 warnings.", out)
 
 
 if __name__ == "__main__":

@@ -142,13 +142,21 @@ odoo-lint ./my_addons --exclude legacy_module --strict-x2many --limit 20 --json
 ## GitHub Action
 
 ```yaml
-- uses: Katsari/odoo-agent-kit@v0.1.0
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+
+- uses: Katsari/odoo-agent-kit@v0.1.1
   with:
     path: "."
     exclude: ""
+    changed-only: ${{ github.event_name == 'pull_request' }}
+    base: ${{ github.event.pull_request.base.sha }}
     strict-x2many: "false"
     fail-on-warn: "false"
 ```
+
+Setting `base` implies `changed-only` and diffs from the merge-base so PRs only lint files they touch, while `workflow_dispatch` runs with an empty `base` scan the full repository.
 
 ## Tests
 

@@ -401,8 +401,18 @@ def _git_changed_files(targets: list[Path], base: str, exclude: set[str] | None 
         raise RuntimeError(top.stderr.strip() or f"Not a git repository: {probe_dir}")
     repo_root = Path(top.stdout.strip()).resolve()
 
+    diff_ref = base
+    if base != "HEAD":
+        mb = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", base, "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        if mb.returncode == 0 and mb.stdout.strip():
+            diff_ref = mb.stdout.strip()
+
     diff = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-only", "--diff-filter=ACMRTUXB", base],
+        ["git", "-C", str(repo_root), "diff", "--name-only", "--diff-filter=ACMRTUXB", diff_ref],
         capture_output=True,
         text=True,
     )
@@ -419,6 +429,7 @@ def _git_changed_files(targets: list[Path], base: str, exclude: set[str] | None 
     if untracked.returncode == 0:
         rel_paths.update(ln.strip() for ln in untracked.stdout.splitlines() if ln.strip())
 
+    cwd = Path.cwd().resolve()
     resolved_targets = [t.resolve() for t in targets]
     matched: list[Path] = []
     for rel in sorted(rel_paths):
@@ -427,11 +438,11 @@ def _git_changed_files(targets: list[Path], base: str, exclude: set[str] | None 
             continue
         for t in resolved_targets:
             if cand == t:
-                matched.append(cand)
+                matched.append(cand.relative_to(cwd) if cand.is_relative_to(cwd) else cand)
                 break
             if t.is_dir() and cand.is_relative_to(t):
                 if not any(part in skip for part in cand.relative_to(t).parts):
-                    matched.append(cand)
+                    matched.append(cand.relative_to(cwd) if cand.is_relative_to(cwd) else cand)
                 break
     return matched
 
