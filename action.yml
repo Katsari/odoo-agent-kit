@@ -29,6 +29,14 @@ inputs:
     description: Git ref to diff against (implies changed-only; e.g. github.event.pull_request.base.sha).
     required: false
     default: ""
+  ruff:
+    description: Also run Ruff on the same Python files (uses repo ruff.toml/pyproject.toml if present, else Odoo-safe defaults).
+    required: false
+    default: "false"
+  ruff-select:
+    description: Optional Ruff rule codes to select (overrides default E9,F,B or repo select).
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -60,3 +68,51 @@ runs:
         fi
         # shellcheck disable=SC2086
         PYTHONPATH="${{ github.action_path }}/src" python3 -m odoo_agent_kit.lint "${ARGS[@]}" -- $LINT_PATH
+
+    - name: Run ruff
+      if: inputs.ruff == 'true' && (success() || failure())
+      shell: bash
+      env:
+        LINT_PATH: ${{ inputs.path }}
+        LINT_EXCLUDE: ${{ inputs.exclude }}
+        LINT_CHANGED_ONLY: ${{ inputs.changed-only }}
+        LINT_BASE: ${{ inputs.base }}
+        RUFF_SELECT: ${{ inputs.ruff-select }}
+      run: |
+        if ! command -v ruff >/dev/null 2>&1; then
+          python3 -m pip install --quiet --disable-pip-version-check ruff
+        fi
+        PYTHONPATH="${{ github.action_path }}/src" python3 - <<'PY'
+        import os, shlex, subprocess, sys
+        from pathlib import Path
+        from odoo_agent_kit.lint import _git_changed_files, iter_target_files
+
+        targets = [Path(p) for p in (shlex.split(os.environ.get("LINT_PATH", ".")) or ["."])]
+        exclude = {x.strip() for x in os.environ.get("LINT_EXCLUDE", "").split(",") if x.strip()}
+        base = os.environ.get("LINT_BASE", "").strip()
+        changed_only = os.environ.get("LINT_CHANGED_ONLY", "false") == "true"
+
+        if base or changed_only:
+            py_files = _git_changed_files(targets, base or "HEAD", exclude=exclude, suffixes=(".py",))
+        else:
+            py_files = [p for p in iter_target_files(targets, exclude=exclude) if p.suffix == ".py"]
+
+        if not py_files:
+            print("No Python files to check with ruff.")
+            sys.exit(0)
+
+        has_config = any(Path(name).is_file() for name in ("ruff.toml", ".ruff.toml")) or (
+            Path("pyproject.toml").is_file()
+            and "[tool.ruff" in Path("pyproject.toml").read_text(encoding="utf-8", errors="replace")
+        )
+
+        cmd = ["ruff", "check", "--output-format=github"]
+        ruff_select = os.environ.get("RUFF_SELECT", "").strip()
+        if ruff_select:
+            cmd.extend(["--select", ruff_select])
+        elif not has_config:
+            cmd.extend(["--select", "E9,F,B", "--per-file-ignores", "__init__.py:F401"])
+
+        cmd.extend(str(p) for p in py_files)
+        sys.exit(subprocess.run(cmd).returncode)
+        PY

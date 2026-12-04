@@ -185,12 +185,14 @@ jobs:
         with:
           base: ${{ github.event.pull_request.base.sha }}
           strict-x2many: "true"
+          ruff: "true"
 
       - name: Lint full repository
         if: github.event_name == 'workflow_dispatch'
         uses: Katsari/odoo-agent-kit@v0.2.0
         with:
           exclude: "third_party"
+          ruff: "true"
 ```
 
 All inputs are optional (`.git`, `.github`, `__pycache__`, and `.venv` are already skipped by default):
@@ -203,8 +205,8 @@ All inputs are optional (`.git`, `.github`, `__pycache__`, and `.venv` are alrea
 | `changed-only` | `"false"` | Only lint git-changed and untracked files against `HEAD`. |
 | `strict-x2many` | `"false"` | Warn on legacy `(0, 0, ...)` x2many tuple commands. |
 | `fail-on-warn` | `"false"` | Fail the workflow on warnings as well as errors. |
-
-Pair it with a lightweight `ruff` step (`--select E9,F63,F7,F82,F811` on changed `.py` files, ignoring `F401` in `__init__.py`) to also catch Python syntax errors, undefined names, and redefined symbols without style churn.
+| `ruff` | `"false"` | Also run Ruff on the same Python files (uses repo `ruff.toml`/`pyproject.toml` if present, else `E9,F,B` with `__init__.py:F401` ignored). |
+| `ruff-select` | `""` | Optional Ruff rule codes to select (overrides the default `E9,F,B` or repo `select`). |
 
 ## Tests
 
