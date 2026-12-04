@@ -2,7 +2,17 @@
 
 Offline AST/XML code graph, Odoo 19 static linter, GitHub Action, and agent skill for AI coding agents and CI.
 
-Pure Python 3.10+ standard library. Zero dependencies. No running Odoo server or MCP token overhead.
+## Why
+
+Odoo codebases are hard for AI coding agents to navigate with `grep` or `rg`. A single model (`account.move`) or form view (`account.view_move_form`) is spread across dozens of inherited modules whose real execution order depends on `__manifest__.py` dependencies, `data` load order, and view `priority`. Text search cannot see that order, cannot tell whether an override calls `super()`, and misses `@api.depends`, `related=` fields, and XML `xpath` chains.
+
+Without a code graph, an agent spends 10-20 tool calls and thousands of context tokens reading whole files to orient itself, and still risks missing a downstream override or writing removed Odoo 17/18 patterns (`stock.valuation.layer`, `_sql_constraints`, `<tree>`, `attrs=`).
+
+`odoo-agent-kit` replaces that loop with fast, capped CLI queries:
+
+- **One command instead of a grep loop:** get the exact `file:line` locations of every override, dependency, or `xpath` in `__manifest__.py` load order (~0.2s), so the agent reads only the lines that matter and keeps context small.
+- **No server, no MCP overhead:** pure Python 3.10+ standard library, zero dependencies, local SQLite index that auto-refreshes changed files.
+- **Catch Odoo 19 breaks before running Odoo:** `odoo-lint --changed` checks only the files you touched against 25+ Odoo 19 AST and XML rules in under a second.
 
 ## What you get
 
