@@ -1,0 +1,47 @@
+name: Odoo 19 Static Lint
+description: Static AST and XML linter that catches Odoo 19 breaking changes and annotates pull requests inline.
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  path:
+    description: File or directory to scan (space-separated for multiple paths).
+    required: false
+    default: "."
+  exclude:
+    description: Comma-separated module or directory names to skip.
+    required: false
+    default: ""
+  strict-x2many:
+    description: Warn on legacy (0, 0, ...) x2many tuple commands.
+    required: false
+    default: "false"
+  fail-on-warn:
+    description: Fail the step on warnings as well as errors.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Run odoo-lint
+      shell: bash
+      env:
+        LINT_PATH: ${{ inputs.path }}
+        LINT_EXCLUDE: ${{ inputs.exclude }}
+        LINT_STRICT_X2MANY: ${{ inputs.strict-x2many }}
+        LINT_FAIL_ON_WARN: ${{ inputs.fail-on-warn }}
+      run: |
+        ARGS=(--github-annotations)
+        if [ -n "$LINT_EXCLUDE" ]; then
+          ARGS+=(--exclude "$LINT_EXCLUDE")
+        fi
+        if [ "$LINT_STRICT_X2MANY" = "true" ]; then
+          ARGS+=(--strict-x2many)
+        fi
+        if [ "$LINT_FAIL_ON_WARN" = "true" ]; then
+          ARGS+=(--fail-on-warn)
+        fi
+        # shellcheck disable=SC2086
+        PYTHONPATH="${{ github.action_path }}/src" python3 -m odoo_agent_kit.lint "${ARGS[@]}" -- $LINT_PATH
