@@ -141,22 +141,55 @@ odoo-lint ./my_addons --exclude legacy_module --strict-x2many --limit 20 --json
 
 ## GitHub Action
 
-```yaml
-- uses: actions/checkout@v4
-  with:
-    fetch-depth: 0
+Drop this into `.github/workflows/odoo19-lint.yml` to lint changed files on every PR (with inline annotations) and run a full-repo scan on demand:
 
-- uses: Katsari/odoo-agent-kit@v0.1.1
-  with:
-    path: "."
-    exclude: ""
-    changed-only: ${{ github.event_name == 'pull_request' }}
-    base: ${{ github.event.pull_request.base.sha }}
-    strict-x2many: "false"
-    fail-on-warn: "false"
+```yaml
+name: Odoo 19 Lint
+
+on:
+  pull_request:
+    branches: ["19.0", "main"]
+  workflow_dispatch:
+
+concurrency:
+  group: odoo19-lint-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Lint PR changes
+        if: github.event_name == 'pull_request'
+        uses: Katsari/odoo-agent-kit@v0.1.1
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          strict-x2many: "true"
+
+      - name: Lint full repository
+        if: github.event_name == 'workflow_dispatch'
+        uses: Katsari/odoo-agent-kit@v0.1.1
+        with:
+          exclude: "third_party"
 ```
 
-Setting `base` implies `changed-only` and diffs from the merge-base so PRs only lint files they touch, while `workflow_dispatch` runs with an empty `base` scan the full repository.
+All inputs are optional (`.git`, `.github`, `__pycache__`, and `.venv` are already skipped by default):
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `path` | `"."` | File or directory to scan (space-separated for multiple). |
+| `exclude` | `""` | Comma-separated module or directory names to skip. |
+| `base` | `""` | Git ref to diff against via `merge-base` (implies `changed-only`). |
+| `changed-only` | `"false"` | Only lint git-changed and untracked files against `HEAD`. |
+| `strict-x2many` | `"false"` | Warn on legacy `(0, 0, ...)` x2many tuple commands. |
+| `fail-on-warn` | `"false"` | Fail the workflow on warnings as well as errors. |
 
 ## Tests
 
